@@ -14,6 +14,7 @@ import {
 } from '../core/jobsReliability.js';
 import { StudioLifeMovieRenderPayloadSchema } from './studioLifeMovieContract.js';
 import { isActiveRuntimeJobType, RUNTIME_JOB_REGISTRY } from '../core/runtimeJobTypes.js';
+import { evaluateCatastrophicSafetyReview, safetyAssessmentRef } from '../core/catastrophicHarmSafety.js';
 
 const MAX_PAYLOAD_BYTES = parseInt(process.env.URAI_JOBS_MAX_PAYLOAD_BYTES || '', 10) || 32768;
 const MAX_CREATE_PER_MINUTE = parseInt(process.env.URAI_JOBS_CREATE_RATE_LIMIT_PER_MINUTE || '', 10) || 10;
@@ -272,6 +273,21 @@ const handler = async (data: any, context: CallableContext, user: unknown) => {
       'failed-precondition',
       'Communications jobs require a canonical server-owned tenantId matching the Communications tenant contract.'
     );
+  }
+
+  // R1820 / P0: server-only signed safety authorization; never accept client-supplied approval.
+  // This must precede idempotency lookup, rate limiting, and job/queue creation.
+  const safetySubject = { ownerUid: uid, jobType, tenantId: tenantId || undefined, payload };
+  const assessmentRef = safetyAssessmentRef(safetySubject);
+  if (!assessmentRef) {
+    throw httpsError('failed-precondition', 'Catastrophic-harm safety assessment subject is invalid.');
+  }
+  const safetyAssessment = await assessmentRef.get();
+  const safetyDecision = evaluateCatastrophicSafetyReview(
+    safetySubject, safetyAssessment.exists ? safetyAssessment.data() : undefined
+  );
+  if (!safetyDecision.allowed) {
+    throw httpsError('failed-precondition', `Catastrophic-harm safety admission denied: ${safetyDecision.code}.`);
   }
 
   const db = getFirestore();
