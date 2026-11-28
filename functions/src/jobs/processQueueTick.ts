@@ -6,6 +6,7 @@ import type { Job, JobQueueEntry, JobQueueStatus, JobLease } from '@urai-jobs/sh
 import { jobDoc, jobQueueEntryDoc } from '../core/firestore-paths.js';
 import { canRequeueUnstartedLease, isTerminalJobStatus } from './executionGuards.js';
 import { consentBlockRef, isConsentContext } from '../privacy/consentBlocks.js';
+import { evaluateCatastrophicSafetyReview, safetyAssessmentRef } from '../core/catastrophicHarmSafety.js';
 
 const MAX_JOBS_TO_LEASE_PER_TICK = 10;
 const MAX_DISPATCH_RETRIES = 3;
@@ -267,6 +268,31 @@ export const processQueueTick = onSchedule('every 1 minutes', async () => {
         return null;
       }
       if (job.status !== 'PENDING') return null;
+
+      // R1820: recheck the signed review inside the leasing transaction.
+      // A queued job cannot outlive its review or continue after revocation.
+      const safetyRef = safetyAssessmentRef(job);
+      const safetySnapshot = safetyRef ? await transaction.get(safetyRef) : null;
+      const safetyDecision = evaluateCatastrophicSafetyReview(
+        job, safetySnapshot?.exists ? safetySnapshot.data() : undefined
+      );
+      if (!safetyDecision.allowed) {
+        const reason = `Catastrophic-harm safety lease denied: ${safetyDecision.code}.`;
+        transaction.update(masterJobRef, {
+          status: 'CANCELLED',
+          lease: FieldValue.delete(),
+          updatedAt: now,
+          completedAt: now,
+          error: { message: reason },
+        });
+        transaction.update(queueRef, {
+          status: 'CANCELLED',
+          lease: FieldValue.delete(),
+          updatedAt: now,
+          'dispatch.lastError': reason,
+        });
+        return null;
+      }
 
       const consentContexts = jobConsentContexts(job);
       if (job.ownerUid && consentContexts.length > 0) {
