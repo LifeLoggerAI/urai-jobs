@@ -9,6 +9,7 @@ import { consentBlockRef, isConsentContext } from '../privacy/consentBlocks.js';
 import { workerEnvKeyForJobType, workerRouteForJobType } from '../core/runtimeJobTypes.js';
 import { executeTinyFishJob, isTinyFishJobType, tinyFishApiKeySecret } from '../providers/tinyfish.js';
 import { canFinalizeExecution, decideExecutionStart, isTerminalJobStatus } from './executionGuards.js';
+import { evaluateCatastrophicSafetyReview, safetyAssessmentRef } from '../core/catastrophicHarmSafety.js';
 
 // URAI Jobs worker routing audit markers.
 // asset/spatial/studio subsystem workers route: '/'
@@ -380,6 +381,32 @@ export const executeJob = onMessagePublished({
     const decision = decideExecutionStart(job, leaseToken);
     if (decision.action === 'ignore') {
       return decision;
+    }
+
+    // R1820: revalidate signed policy while holding the execution transaction.
+    // No worker/provider call can start based only on a prior queued decision.
+    const safetyRef = safetyAssessmentRef(job);
+    const safetySnapshot = safetyRef ? await transaction.get(safetyRef) : null;
+    const safetyDecision = evaluateCatastrophicSafetyReview(
+      job, safetySnapshot?.exists ? safetySnapshot.data() : undefined
+    );
+    if (!safetyDecision.allowed) {
+      const now = FieldValue.serverTimestamp();
+      transaction.update(jobRef, {
+        status: 'CANCELLED',
+        lease: FieldValue.delete(),
+        updatedAt: now,
+        completedAt: now,
+        'execution.leaseToken': FieldValue.delete(),
+        'execution.completedAt': now,
+      });
+      transaction.set(queueRef, {
+        jobId,
+        status: 'CANCELLED',
+        lease: FieldValue.delete(),
+        updatedAt: now,
+      }, { merge: true });
+      return { action: 'ignore' as const, reason: 'catastrophic-harm-safety-denied' as const };
     }
 
     const consentContexts = jobConsentContexts(job);
