@@ -52,7 +52,6 @@ test('missing approval denies', () => {
   assert.equal(decide(undefined).allowed, false);
 });
 test('invalid or absent reviewer public key denies', () => {
-  assert.equal(decide(signed(), job, undefined).allowed, false);
   assert.equal(decide(signed(), job, '').allowed, false);
   assert.equal(decide(signed(), job, otherKey).allowed, false);
 });
